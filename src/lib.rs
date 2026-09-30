@@ -190,6 +190,8 @@ fn build_router_full(
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .pool_max_idle_per_host(50)
+        // Lot C3 : sondes TCP sur les connexions amont (flux longs silencieux).
+        .tcp_keepalive(Duration::from_secs(30))
         .build()
         .map_err(|e| mcp_core::error::Error::Upstream(e.to_string()))?;
     let app_state = AppState {
@@ -238,6 +240,9 @@ async fn mcp_handler(State(state): State<AppState>, req: Request) -> Response {
         .map(|c| c.0.clone());
 
     let mut body_bytes: Option<Vec<u8>> = None;
+    // Lot C2 : relais en flux autorise seulement pour une methode JSON-RPC
+    // lisible autre que `tools/list` (filtre de visibilite => bufferise).
+    let mut stream_ok = false;
     if matches!(method, Method::POST | Method::PUT | Method::PATCH) {
         let bytes =
             match axum::body::to_bytes(body, mcp_http::hardening::DEFAULT_MAX_BODY_BYTES).await {
@@ -291,6 +296,7 @@ async fn mcp_handler(State(state): State<AppState>, req: Request) -> Response {
                 }
                 CallDecision::Passthrough => {}
             }
+            stream_ok = post_streamable(&bytes);
             body_bytes = Some(bytes.to_vec());
         }
     }
@@ -304,8 +310,92 @@ async fn mcp_handler(State(state): State<AppState>, req: Request) -> Response {
         body_bytes,
         &scopes,
         identite,
+        stream_ok,
     )
     .await
+}
+
+/// Vrai si la reponse a ce corps POST peut etre relayee en flux : objet
+/// JSON-RPC avec une `method` differente de `tools/list`. Tout le reste
+/// (tools/list, reponses client sans methode, illisible) reste bufferise.
+pub fn post_streamable(body: &[u8]) -> bool {
+    match serde_json::from_slice::<serde_json::Value>(body) {
+        Ok(v) => match v.get("method").and_then(|m| m.as_str()) {
+            Some(m) => m != "tools/list",
+            None => false,
+        },
+        Err(_) => false,
+    }
+}
+
+/// `x-request-id` entrant (pose par nginx) s'il est sur : ASCII
+/// `[A-Za-z0-9._-]`, 1..=128 car. ; sinon `None`.
+fn request_id(headers: &axum::http::HeaderMap) -> Option<String> {
+    let v = headers.get("x-request-id")?.to_str().ok()?.trim();
+    if v.is_empty()
+        || v.len() > 128
+        || !v
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+    {
+        return None;
+    }
+    Some(v.to_string())
+}
+
+/// Nature d'une erreur reqwest, sans detail interne (ni en-tete ni corps).
+fn error_kind(e: &reqwest::Error) -> &'static str {
+    if e.is_timeout() {
+        "timeout"
+    } else if e.is_connect() {
+        "connect"
+    } else if e.is_body() {
+        "body"
+    } else if e.is_decode() {
+        "decode"
+    } else if e.is_request() {
+        "request"
+    } else {
+        "other"
+    }
+}
+
+fn bad_gateway(kind: &str) -> Response {
+    json_response(
+        StatusCode::BAD_GATEWAY,
+        error::bad_gateway_body(&format!("HttpError:{kind}")),
+    )
+}
+
+/// Enveloppe le flux amont : journalise une coupure en cours de flux
+/// (`body`/`timeout`...) avec rid, methode, chemin, duree, octets relayes.
+fn relay_stream(
+    upstream: reqwest::Response,
+    rid: String,
+    method: Method,
+    path: String,
+    started: std::time::Instant,
+) -> Body {
+    use futures_util::StreamExt;
+    let mut relayed: u64 = 0;
+    let stream = upstream.bytes_stream().map(move |item| {
+        match &item {
+            Ok(chunk) => relayed += chunk.len() as u64,
+            Err(e) => {
+                tracing::error!(
+                    rid = %rid,
+                    method = %method,
+                    path = %path,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    relayed_bytes = relayed,
+                    kind = error_kind(e),
+                    "flux amont coupe en cours de relais"
+                );
+            }
+        }
+        item
+    });
+    Body::from_stream(stream)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -318,9 +408,13 @@ async fn forward(
     body: Option<Vec<u8>>,
     scopes: &HashSet<String>,
     identite: Option<String>,
+    stream_ok: bool,
 ) -> Response {
     use mcp_http::proxy as hp;
 
+    let started = std::time::Instant::now();
+    let rid = request_id(headers);
+    let rid_log = rid.clone().unwrap_or_else(|| "-".to_string());
     let outgoing = hp::forward_request_headers(headers);
     let url = match query {
         Some(q) if !q.is_empty() => format!("{}{}?{q}", state.upstream, path),
@@ -329,6 +423,10 @@ async fn forward(
     let mut builder = state.client.request(method.clone(), url);
     for (name, value) in outgoing.iter() {
         builder = builder.header(name, value);
+    }
+    // Lot C : correlation nginx -> facade -> backend (`rid=` cote Python).
+    if let Some(r) = &rid {
+        builder = builder.header("x-request-id", r.as_str());
     }
     // Acteur propage APRES authentification (jamais lu depuis l'exterieur).
     if let Some(id) = identite.filter(|s| !s.is_empty()) {
@@ -353,40 +451,57 @@ async fn forward(
     }
     let upstream = match builder.send().await {
         Ok(r) => r,
-        Err(_) => {
-            return json_response(
-                StatusCode::BAD_GATEWAY,
-                error::bad_gateway_body("HttpError"),
+        Err(e) => {
+            let kind = error_kind(&e);
+            tracing::error!(
+                rid = %rid_log,
+                method = %method,
+                path = %path,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                kind,
+                "502: envoi amont en echec"
             );
+            return bad_gateway(kind);
         }
     };
     let status =
         StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let out_headers = hp::forward_response_headers(upstream.headers());
-
-    if *method == Method::GET {
-        let stream = upstream.bytes_stream();
-        let mut builder = Response::builder().status(status);
-        for (name, value) in out_headers.iter() {
-            builder = builder.header(name, value);
-        }
-        return builder
-            .body(Body::from_stream(stream))
-            .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
-    }
-
     let content_type = out_headers
         .get(axum::http::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
+
+    // GET (flux autonome) et POST en flux SSE hors `tools/list` : relais
+    // direct, en-tetes au client des leur arrivee, pings amont relayes.
+    let is_sse = content_type
+        .to_ascii_lowercase()
+        .contains("text/event-stream");
+    if *method == Method::GET || (*method == Method::POST && stream_ok && is_sse) {
+        let body = relay_stream(upstream, rid_log, method.clone(), path.to_string(), started);
+        let mut builder = Response::builder().status(status);
+        for (name, value) in out_headers.iter() {
+            builder = builder.header(name, value);
+        }
+        return builder
+            .body(body)
+            .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
+    }
+
     let mut bytes = match upstream.bytes().await {
         Ok(b) => b.to_vec(),
-        Err(_) => {
-            return json_response(
-                StatusCode::BAD_GATEWAY,
-                error::bad_gateway_body("HttpError"),
+        Err(e) => {
+            let kind = error_kind(&e);
+            tracing::error!(
+                rid = %rid_log,
+                method = %method,
+                path = %path,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                kind,
+                "502: lecture du corps amont en echec"
             );
+            return bad_gateway(kind);
         }
     };
     if *method == Method::POST {

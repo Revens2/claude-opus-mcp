@@ -258,6 +258,7 @@ name = "claude-opus-mcp"
 version = "0.3.0"
 dependencies = [
  "axum",
+ "futures-util",
  "mcp-auth",
  "mcp-core",
  "mcp-gateway",
