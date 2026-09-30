@@ -183,7 +183,7 @@ async fn relais_injecte_acteur() {
         axum::routing::post(|req: axum::extract::Request| async move {
             let h = req.headers();
             let acteur = h
-                .get("x-astra-gw-acteur")
+                .get("x-opus-gw-acteur")
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("")
                 .to_string();
